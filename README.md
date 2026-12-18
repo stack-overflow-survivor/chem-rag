@@ -1,240 +1,162 @@
-# chem-rag
+# Chemical Property Retrieval
 
-GenAI application that extracts chemical properties (boiling points, flash points, flammability limits) from technical literature using **Retrieval-Augmented Generation (RAG)** with **Google Gemini** and **hybrid search**.
+Hybrid search over chemical literature with structured property extraction and a ground truth evaluation set.
 
-## Overview
+**Status:** Working prototype | **Stack:** Python, ChromaDB, Gemini | **Run:** `python src/main.py --help`
 
-Processes millions of pages of chemical documents (SDS sheets, handbooks, technical literature) and extracts structured property data on demand. Built with a hybrid search architecture that combines vector similarity with keyword re-ranking to maximize retrieval precision.
+[Architecture](#system-architecture) · [Capabilities](#core-capabilities) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks-and-evaluation)
 
-**Evaluation results on benchmark compounds:**
+## System Architecture
 
-| Compound | Precision | Recall | F1 | Delta (BP) |
-|----------|-----------|--------|----|------------|
-| Ethanol  | 100% | 100% | **1.000** | ±0.03°C |
-| Acetone  | 100% | 100% | **1.000** | ±0.05°C |
+The pipeline reads PDF files page by page, keeps each extracted table as its own chunk, and splits body text at sentence boundaries. Default chunks hold 512 tokens with 64 tokens of overlap, counted with the `cl100k_base` tokenizer.
 
-## Architecture
+Chunks are embedded through the Gemini API and stored in a local ChromaDB collection with cosine distance. A query retrieves three times the requested count by vector similarity, adds a keyword bonus, and sends the top chunks to Gemini for structured extraction.
 
-```
-PDF Documents
-     │
-     ▼
-┌─────────────┐     pdfplumber + PyMuPDF
-│   ingest.py │  ── table-aware extraction
-│             │  ── sentence-boundary chunking
-│             │  ── 512 token chunks, 64 overlap
-└──────┬──────┘
-       │ chunks
-       ▼
-┌─────────────┐     Gemini gemini-embedding-001
-│   embed.py  │  ── 3072-dimensional embeddings
-│             │  ── ChromaDB (cosine similarity)
-│             │  ── idempotent (skip existing)
-└──────┬──────┘
-       │ vector store
-       ▼
-┌─────────────┐     Hybrid Search
-│   embed.py  │  ── vector similarity (HNSW)
-│ hybrid_search│ ── keyword re-ranking (+0.15 boost)
-└──────┬──────┘
-       │ top-k chunks
-       ▼
-┌─────────────┐     Gemini gemini-2.5-flash
-│  extract.py │  ── JSON schema-guided extraction
-│             │  ── Pydantic validation
-│             │  ── unit normalization (°F/K → °C)
-└──────┬──────┘
-       │ ChemicalProperties
-       ▼
-┌──────────────┐
-│  evaluate.py │  ── Precision / Recall / F1
-│              │  ── ±tolerance matching
-│              │  ── ground truth CSV
-└──────────────┘
+```text
+[PDF files in data/raw]
+      |
+      v
+[ingest.py page and table extraction]
+      |
+      v
+[Sentence boundary chunks with source and page metadata]
+      |
+      v
+[embed.py Gemini embeddings] > [ChromaDB collection chem_properties]
+      |
+      v
+[Hybrid search with keyword bonus]
+      |
+      v
+[extract.py structured property extraction]
+      |
+      v
+[evaluate.py scoring against ground truth CSV]
 ```
 
-## Extracted Properties
+## Core Capabilities
 
-For each compound:
+* **PDF Ingestion**: Extracts body text and tables with pdfplumber, falls back to PyMuPDF when pdfplumber fails, and records source file and page number on every chunk
+* **Hybrid Search**: Retrieves 30 vector candidates for a default request of 10 chunks, then adds 0.15 per matched keyword term before ranking
+* **Structured Extraction**: Returns boiling point, melting point, flash point, flammability details, molecular weight, density, vapor pressure, solubility, CAS number, and a confidence value through Pydantic models
+* **Unit Handling**: Normalizes extracted temperatures to Celsius from Fahrenheit or Kelvin before display and scoring
+* **Idempotent Indexing**: Derives each chunk ID from source, page, position, and text, then skips chunk IDs already present in the collection
+* **Ground Truth Scoring**: Scores one compound at a time against CSV entries with per entry tolerances and reports precision, recall, and F1
 
-| Property | Type |
-|----------|------|
-| Boiling point | °C (normalized) |
-| Melting point | °C (normalized) |
-| Flash point | °C (closed cup) |
-| Flammability class | NFPA 30 (IA / IB / IC / II / III) |
-| LEL / UEL | % v/v in air |
-| Molecular weight | g/mol |
-| Density | g/cm³ |
-| Vapor pressure | kPa at temperature |
-| Solubility | qualitative |
-| CAS number | string |
-| Confidence score | 0.0 – 1.0 |
+## Tech Stack
 
-## Setup
+| Component | Technology | Purpose |
+| --- | --- | --- |
+| Language and CLI | Python and Typer | Command line pipeline with Rich output |
+| PDF parsing | pdfplumber and PyMuPDF | Page text and table extraction |
+| Embeddings | Gemini `text-embedding-004` by default | Document and query vectors through the Gemini API |
+| Vector store | ChromaDB | Local persistent collection with cosine distance |
+| Extraction model | Gemini `gemini-2.0-flash` by default | JSON property extraction at temperature 0 |
+| Data validation | Pydantic | Typed chemical property schema |
+| Evaluation | CSV ground truth and custom scoring | Tolerance based precision, recall, and F1 |
 
-**Requirements:** Python 3.12+, pip
+## Quickstart
+
+### Prerequisites
+
+* **Python**: Version 3.12 or higher, verified locally on Python 3.12.3
+* **Gemini API key**: Required for ingest, query, evaluate, and stats commands
+* **PDF documents**: Supplied by the user, since no PDF files are checked into the repository
+
+### Local setup
+
+1. Clone the repository and enter the project directory:
 
 ```bash
-# 1. Clone the repo
-git clone https://github.com/data-geek-astronomy/chem-rag.git
+git clone https://github.com/stack-overflow-survivor/chem-rag.git
 cd chem-rag
-
-# 2. Create virtual environment
-python -m venv venv
-source venv/bin/activate       # Windows: venv\Scripts\activate
-
-# 3. Install dependencies
-pip install -r requirements.txt
-
-# 4. Configure API key
-cp .env.template .env
-# Edit .env and add your GEMINI_API_KEY from https://aistudio.google.com
 ```
 
-## Configuration
-
-Edit `.env` to configure models and chunking:
-
-```env
-GEMINI_API_KEY=your-key-here
-
-# Models
-EMBEDDING_MODEL=models/gemini-embedding-001
-CHAT_MODEL=models/gemini-2.5-flash
-
-# ChromaDB storage path
-CHROMA_PERSIST_DIR=./data/chroma_db
-
-# Chunking
-CHUNK_SIZE=512       # tokens per chunk
-CHUNK_OVERLAP=64     # overlap between chunks
-```
-
-## Usage
-
-### 1. Add documents
-
-Drop PDF files (SDS sheets, chemical handbooks, technical manuals) into `data/raw/`:
-
-```
-data/raw/
-├── ethanol_sds.pdf
-├── solvent_handbook.pdf
-└── msds_collection.pdf
-```
-
-### 2. Ingest
-
-Parse and embed all PDFs into the vector store:
+2. Create an environment and install dependencies:
 
 ```bash
-python src/main.py ingest
-
-# Or a single file:
-python src/main.py ingest --pdf data/raw/ethanol_sds.pdf
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-### 3. Query
+3. Copy the configuration template and add a Gemini API key:
 
-Extract properties for a compound:
+```bash
+cp .env.template .env
+```
+
+Edit `.env` and set `GEMINI_API_KEY`. The template also sets `EMBEDDING_MODEL`, `CHAT_MODEL`, `CHROMA_PERSIST_DIR`, `CHUNK_SIZE`, and `CHUNK_OVERLAP`, and the CLI loads `.env` from the repository root.
+
+4. Add PDF files and build the index:
+
+```bash
+mkdir -p data/raw
+cp /path/to/your/documents.pdf data/raw/
+python src/main.py ingest
+```
+
+A single file can be indexed with `python src/main.py ingest --pdf data/raw/documents.pdf`.
+
+5. Query a compound and score it against the ground truth file:
 
 ```bash
 python src/main.py query "Ethanol"
-python src/main.py query "Acetone"
-python src/main.py query "Diethyl Ether"
-
-# Show retrieved chunks before extraction:
 python src/main.py query "Toluene" --show-chunks
+python src/main.py evaluate "Ethanol"
+python src/main.py stats
 ```
 
-**Example output:**
-```
-Chemical: Ethanol
-CAS: 64-17-5
-Confidence: 90%
+## Benchmarks And Evaluation
 
-Physical Properties:
-  Boiling Point: 78.4 °C — at 1 atm
-  Melting Point: -114.1 °C
-  Flash Point: 13.0 °C — Closed cup
-  Molecular Weight: 46.07 g/mol
-  Density: 0.789 g/cm³
-  Vapor Pressure: 5.95 kPa (at 20 °C)
-  Solubility: Miscible with water in all proportions
+The checked in evaluation set is small and its size is stated plainly here. The file `data/ground_truth/ground_truth.csv` holds 15 entries covering 6 compounds, with 3 entries each for Ethanol, Acetone, and Methanol and 2 entries each for Toluene, Benzene, and Hexane.
 
-Flammability:
-  Flammable: True
-  Flash Point: 13.0 °C — Closed cup
-  Class: Class IB Flammable Liquid
-  LEL: 3.3%  UEL: 19.0%
-```
+The 15 entries cover boiling point for 6 compounds, flash point for 6 compounds, and melting point for 3 compounds, all sourced from the NIST WebBook. Tolerances are 2 degrees Celsius for 13 entries and 3 degrees Celsius for 2 entries, and each evaluate run scores a single compound, so one run covers only 2 or 3 entries.
 
-### 4. Evaluate
+No PDF corpus, vector index, or extraction output is checked into the repository, so end to end precision, recall, and F1 could not be reproduced for this README. The earlier README reported perfect scores for Ethanol and Acetone only, and that claim is removed here because no supporting outputs are present to verify it.
 
-Compare extracted values against ground truth:
+| Metric | Baseline | Current System | Notes |
+| --- | --- | --- | --- |
+| Ground truth entries | Not applicable | 15 entries | Counted from the checked in CSV |
+| Compounds covered | Not applicable | 6 compounds | Ethanol, Acetone, Methanol, Toluene, Benzene, Hexane |
+| Property types covered | Not applicable | 3 types | Boiling point, flash point, melting point |
+| End to end F1 | Not measured | Not reproduced | Needs a Gemini key and a user supplied PDF corpus |
+| Offline scoring check | Not applicable | 3 of 3 exact values matched | Synthetic Ethanol values fed directly to the scorer |
+| Offline chunking check | Not applicable | 6 chunks from 1 page | Synthetic PDF at 64 token chunks with 16 token overlap |
+
+The offline checks verify scoring arithmetic, unit conversion, chunking, and keyword reranking only. They say nothing about extraction accuracy on real documents, which requires indexing a corpus and running the evaluate command per compound:
 
 ```bash
+python src/main.py ingest
 python src/main.py evaluate "Ethanol"
 python src/main.py evaluate "Acetone"
 ```
 
-### 5. Stats
-
-Show index statistics:
-
-```bash
-python src/main.py stats
-```
-
-## Ground Truth
-
-The evaluation CSV lives at `data/ground_truth/ground_truth.csv`. Add entries to benchmark more compounds:
-
-```csv
-compound_name,property_name,expected_value,tolerance,source
-Ethanol,boiling_point_celsius,78.37,2.0,NIST
-Ethanol,flash_point_celsius,13.0,2.0,NIST
-Methanol,boiling_point_celsius,64.7,2.0,NIST
-```
-
-Supported `property_name` values: `boiling_point_celsius`, `melting_point_celsius`, `flash_point_celsius`, `molecular_weight`, `density`
-
 ## Project Structure
 
-```
-chem-rag/
-├── src/
-│   ├── main.py        # CLI entrypoint (Typer)
-│   ├── ingest.py      # PDF parsing + chunking
-│   ├── embed.py       # Gemini embeddings + ChromaDB + hybrid search
-│   ├── extract.py     # LLM property extraction (Pydantic models)
-│   └── evaluate.py    # Precision/Recall/F1 evaluation
-├── data/
-│   ├── raw/           # Drop PDFs here (gitignored)
-│   ├── chroma_db/     # Vector store (gitignored, rebuilt via ingest)
-│   └── ground_truth/
-│       └── ground_truth.csv
-├── notebooks/         # Exploration notebooks
-├── .env.template      # Config template
-├── requirements.txt
-└── README.md
+```text
+src/main.py        Typer CLI with setup, ingest, query, evaluate, and stats commands
+src/ingest.py      PDF text and table extraction plus sentence boundary chunking
+src/embed.py       Gemini embedding function, ChromaDB storage, and hybrid search
+src/extract.py     Pydantic property schema, Gemini extraction, and unit handling
+src/evaluate.py    Ground truth loading and tolerance based scoring
+data/ground_truth/ Checked in evaluation CSV with 15 entries
+data/raw/          User supplied PDF files, created locally and not checked in
+data/chroma_db/    Local vector store, created by ingest and not checked in
+.env.template      Configuration template for key, models, storage, and chunking
+requirements.txt   Python dependency list with minimum versions
 ```
 
-## Tech Stack
+## Limits And Next Steps
 
-| Component | Technology |
-|-----------|-----------|
-| LLM | Google Gemini 2.5 Flash |
-| Embeddings | Gemini Embedding 001 (3072-dim) |
-| Vector store | ChromaDB (local, persistent) |
-| PDF parsing | pdfplumber + PyMuPDF |
-| Data validation | Pydantic v2 |
-| CLI | Typer + Rich |
+* **Evaluation size**: The ground truth set holds 15 entries across 6 compounds, and scoring runs one compound at a time, so results carry wide uncertainty
+* **Scoring scope**: Precision counts only properties present in the ground truth file, so extra extracted properties are never penalized
+* **Keyword bonus**: The 0.15 bonus applies per matched term with no cap, so hybrid scores can exceed 1 and are not probabilities
+* **Corpus gap**: No documents or index ship with the repository, and scanned PDFs get no optical character recognition step
+* **Test gap**: The repository has no test suite, no continuous integration workflow, and no license file
+* **Next step one**: Index a named public corpus, run evaluate for all 6 compounds, and check in the extraction outputs with the commands used
+* **Next step two**: Grow the ground truth file beyond 15 entries and add unit tests for chunking, scoring, and reranking
 
-## Notes
+Built by Aravind Kumar. More systems at github.com/stack-overflow-survivor
 
-- The vector store is **local** — no data leaves your machine except for Gemini API calls
-- Ingestion is **idempotent** — re-running skips already-indexed chunks
-- Supports PDFs in any format: text-based, scanned (via PyMuPDF fallback), and table-heavy SDS sheets
-- Temperature values are automatically normalized to Celsius from °F or K
+Part of a public AI engineering portfolio covering serving, agents, retrieval, and evaluation.
